@@ -711,19 +711,68 @@ func TestEnsureConfiguresLongPathsForCloneFetchAndReset(t *testing.T) {
 	}
 }
 
-func TestEnsureUnknownRefReturnsUnreachableError(t *testing.T) {
-	origin := newOriginFixture(t)
-	dst := filepath.Join(t.TempDir(), "checkout")
-	err := Ensure(context.Background(), Retry{}, origin.url, dst, "missing", false)
-	if err == nil {
-		t.Fatal("Ensure succeeded for missing ref")
+func TestEnsureMissingRefReturnsRefNotFoundError(t *testing.T) {
+	for name, ref := range map[string]string{
+		"branch":             "missing",
+		"commit":             strings.Repeat("a", 40),
+		"trailing path only": "release",
+	} {
+		t.Run(name, func(t *testing.T) {
+			origin := newOriginFixture(t)
+			runGitTest(t, origin.dir, "branch", "topic/release")
+			dst := filepath.Join(t.TempDir(), "checkout")
+			err := Ensure(context.Background(), Retry{}, origin.url, dst, ref, false)
+			var missing *RefNotFoundError
+			if !errors.As(err, &missing) {
+				t.Fatalf("error %T = %v, want *RefNotFoundError", err, err)
+			}
+			if missing.URL != origin.url || missing.Ref != ref {
+				t.Errorf("error = %+v, want URL %q and Ref %q", missing, origin.url, ref)
+			}
+			if errors.As(err, new(*UnreachableError)) {
+				t.Errorf("error %v is also an *UnreachableError", err)
+			}
+		})
 	}
-	var unreachable *UnreachableError
-	if !errors.As(err, &unreachable) {
-		t.Fatalf("error %T = %v, want *UnreachableError", err, err)
-	}
-	if unreachable.URL != origin.url || !strings.Contains(err.Error(), "remote ref") {
-		t.Errorf("error = %v", err)
+}
+
+func TestEnsureFetchFailureWithRefPresentReturnsUnreachableError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ref    func(originFixture) string
+		damage func(t *testing.T, origin originFixture, dst string)
+	}{
+		"remote gone": {
+			ref: func(originFixture) string { return "main" },
+			damage: func(t *testing.T, origin originFixture, _ string) {
+				if err := os.RemoveAll(origin.dir); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		"reset fails after fetching the commit": {
+			ref: func(origin originFixture) string { return origin.firstSHA },
+			damage: func(t *testing.T, _ originFixture, dst string) {
+				if err := os.WriteFile(filepath.Join(dst, ".git", "index.lock"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			origin := newOriginFixture(t)
+			dst := filepath.Join(t.TempDir(), "checkout")
+			if err := Ensure(context.Background(), Retry{}, origin.url, dst, "", false); err != nil {
+				t.Fatalf("Ensure: %v", err)
+			}
+			tc.damage(t, origin, dst)
+			err := Ensure(context.Background(), Retry{}, origin.url, dst, tc.ref(origin), false)
+			if !errors.As(err, new(*UnreachableError)) {
+				t.Fatalf("error %T = %v, want *UnreachableError", err, err)
+			}
+			if errors.As(err, new(*RefNotFoundError)) {
+				t.Errorf("error %v is also a *RefNotFoundError", err)
+			}
+		})
 	}
 }
 
