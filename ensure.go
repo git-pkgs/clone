@@ -29,7 +29,7 @@ func (e *UnreachableError) Unwrap() error {
 
 // RefNotFoundError reports that fetching Ref failed while URL answered
 // without advertising it, typically a commit that was never pushed or a
-// deleted branch. It says nothing about the repository itself.
+// deleted branch.
 type RefNotFoundError struct {
 	URL string
 	Ref string
@@ -422,13 +422,16 @@ func fetchRef(ctx context.Context, retry Retry, url, dst, ref string, full bool)
 	return nil
 }
 
-// refFetchError returns err as a *RefNotFoundError when url answers without
-// ref, and err unchanged otherwise.
+// refFetchError returns the context's error once it has ended, err as a
+// *RefNotFoundError when url answers without ref, and err unchanged otherwise.
 func refFetchError(ctx context.Context, retry Retry, url, ref string, err error) error {
-	if ref == "" || ctx.Err() != nil || !remoteLacksRef(ctx, retry, url, ref, err) {
-		return err
+	if ref != "" && ctx.Err() == nil && remoteLacksRef(ctx, retry, url, ref, err) {
+		err = &RefNotFoundError{URL: url, Ref: ref, Err: err}
 	}
-	return &RefNotFoundError{URL: url, Ref: ref, Err: err}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 // missingCommitMarkers are Git's answers to a fetch of a commit ID the remote
@@ -436,14 +439,12 @@ func refFetchError(ctx context.Context, retry Retry, url, ref string, err error)
 // protocol v0 client.
 var missingCommitMarkers = []string{"not our ref", "unadvertised object"}
 
-// remoteLacksRef reports whether url answers without ref. ls-remote lists refs
-// by name, so a commit ID is judged on the failed fetch's own output instead.
-// ls-remote also matches a pattern against trailing path components, so
-// "release" lists refs/heads/topic/release too and only the names git fetch
-// expands ref to count. A failed probe is not retried, since it then leaves
-// the fetch error unchanged.
+// remoteLacksRef judges a full commit ID on the fetch output, since ls-remote
+// lists refs by name and git fetch reads a shorter hex string as a name.
+// ls-remote matches trailing path components, so "release" also lists
+// refs/heads/topic/release and only the names git fetch expands ref to count.
 func remoteLacksRef(ctx context.Context, retry Retry, url, ref string, fetchErr error) bool {
-	if ValidCommit(ref) {
+	if ValidCommit(ref) && (len(ref) == 40 || len(ref) == 64) {
 		msg := fetchErr.Error()
 		return slices.ContainsFunc(missingCommitMarkers, func(marker string) bool {
 			return strings.Contains(msg, marker)

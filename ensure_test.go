@@ -716,6 +716,7 @@ func TestEnsureMissingRefReturnsRefNotFoundError(t *testing.T) {
 		"branch":             "missing",
 		"commit":             strings.Repeat("a", 40),
 		"trailing path only": "release",
+		"hex-only name":      "deadbeef",
 	} {
 		for _, existing := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/existing checkout %t", name, existing), func(t *testing.T) {
@@ -768,6 +769,67 @@ func TestEnsureProbesMissingRefOnce(t *testing.T) {
 	}
 	if calls["fetch"] != DefaultAttempts || calls["ls-remote"] != 1 {
 		t.Errorf("calls = %v, want %d fetch and 1 ls-remote", calls, DefaultAttempts)
+	}
+}
+
+func TestEnsureReturnsCancellationDuringRefProbe(t *testing.T) {
+	for name, probe := range map[string]struct {
+		out string
+		err error
+	}{
+		"probe fails":   {"", errGitExit},
+		"probe answers": {"", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dst, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			retry := Retry{
+				Run: func(_ context.Context, _ string, _ []string, args ...string) (string, error) {
+					if subcommand(args) == "ls-remote" {
+						cancel()
+						return probe.out, probe.err
+					}
+					return "fatal: couldn't find remote ref main", errGitExit
+				},
+			}
+			err := Ensure(ctx, retry, "https://example.invalid/repo", dst, "main", false)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("error %T = %v, want context.Canceled", err, err)
+			}
+			if errors.As(err, new(*UnreachableError)) || errors.As(err, new(*RefNotFoundError)) {
+				t.Errorf("error %T = %v, want neither *UnreachableError nor *RefNotFoundError", err, err)
+			}
+		})
+	}
+}
+
+func TestEnsureReturnsCancellationDuringReset(t *testing.T) {
+	for _, ref := range []string{"", "main"} {
+		t.Run("ref "+ref, func(t *testing.T) {
+			dst := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dst, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			retry := Retry{
+				Run: func(_ context.Context, _ string, _ []string, args ...string) (string, error) {
+					if subcommand(args) == "reset" {
+						cancel()
+						return "", errors.New("signal: killed")
+					}
+					return "", nil
+				},
+			}
+			err := Ensure(ctx, retry, "https://example.invalid/repo", dst, ref, false)
+			if !errors.Is(err, context.Canceled) || errors.As(err, new(*UnreachableError)) {
+				t.Errorf("error %T = %v, want context.Canceled", err, err)
+			}
+		})
 	}
 }
 
