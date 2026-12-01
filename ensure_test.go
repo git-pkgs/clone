@@ -717,22 +717,71 @@ func TestEnsureMissingRefReturnsRefNotFoundError(t *testing.T) {
 		"commit":             strings.Repeat("a", 40),
 		"trailing path only": "release",
 	} {
-		t.Run(name, func(t *testing.T) {
-			origin := newOriginFixture(t)
-			runGitTest(t, origin.dir, "branch", "topic/release")
-			dst := filepath.Join(t.TempDir(), "checkout")
-			err := Ensure(context.Background(), Retry{}, origin.url, dst, ref, false)
-			var missing *RefNotFoundError
-			if !errors.As(err, &missing) {
-				t.Fatalf("error %T = %v, want *RefNotFoundError", err, err)
-			}
-			if missing.URL != origin.url || missing.Ref != ref {
-				t.Errorf("error = %+v, want URL %q and Ref %q", missing, origin.url, ref)
-			}
-			if errors.As(err, new(*UnreachableError)) {
-				t.Errorf("error %v is also an *UnreachableError", err)
-			}
-		})
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/existing checkout %t", name, existing), func(t *testing.T) {
+				origin := newOriginFixture(t)
+				runGitTest(t, origin.dir, "branch", "topic/release")
+				dst := filepath.Join(t.TempDir(), "checkout")
+				if existing {
+					if err := Ensure(context.Background(), Retry{}, origin.url, dst, "", false); err != nil {
+						t.Fatalf("Ensure: %v", err)
+					}
+				}
+				err := Ensure(context.Background(), Retry{}, origin.url, dst, ref, false)
+				assertRefNotFound(t, err, origin.url, ref)
+			})
+		}
+	}
+}
+
+func TestEnsureCommitDeletedFromRemoteReturnsRefNotFoundError(t *testing.T) {
+	origin := newOriginFixture(t)
+	dst := filepath.Join(t.TempDir(), "checkout")
+	if err := Ensure(context.Background(), Retry{}, origin.url, dst, origin.featureSHA, false); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	runGitTest(t, origin.dir, "branch", "--quiet", "-D", "feature")
+	runGitTest(t, origin.dir, "reflog", "expire", "--expire=now", "--all")
+	runGitTest(t, origin.dir, "gc", "--quiet", "--prune=now")
+	// A plain fetch of a commit dst already holds never asks the remote, so
+	// unshallowing is what sends the request.
+	err := Ensure(context.Background(), Retry{}, origin.url, dst, origin.featureSHA, true)
+	assertRefNotFound(t, err, origin.url, origin.featureSHA)
+}
+
+func TestEnsureProbesMissingRefOnce(t *testing.T) {
+	dst := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dst, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]int{}
+	retry := Retry{
+		Run: func(_ context.Context, _ string, _ []string, args ...string) (string, error) {
+			calls[subcommand(args)]++
+			return "fatal: unable to access 'https://example.invalid/repo/': could not resolve host: example.invalid", errors.New("exit status 128")
+		},
+		Sleep: func(context.Context, time.Duration) error { return nil },
+	}
+	err := Ensure(context.Background(), retry, "https://example.invalid/repo", dst, "main", false)
+	if !errors.As(err, new(*UnreachableError)) {
+		t.Fatalf("error %T = %v, want *UnreachableError", err, err)
+	}
+	if calls["fetch"] != DefaultAttempts || calls["ls-remote"] != 1 {
+		t.Errorf("calls = %v, want %d fetch and 1 ls-remote", calls, DefaultAttempts)
+	}
+}
+
+func assertRefNotFound(t *testing.T, err error, url, ref string) {
+	t.Helper()
+	var missing *RefNotFoundError
+	if !errors.As(err, &missing) {
+		t.Fatalf("error %T = %v, want *RefNotFoundError", err, err)
+	}
+	if missing.URL != url || missing.Ref != ref {
+		t.Errorf("error = %+v, want URL %q and Ref %q", missing, url, ref)
+	}
+	if errors.As(err, new(*UnreachableError)) {
+		t.Errorf("error %v is also an *UnreachableError", err)
 	}
 }
 
@@ -745,6 +794,14 @@ func TestEnsureFetchFailureWithRefPresentReturnsUnreachableError(t *testing.T) {
 			ref: func(originFixture) string { return "main" },
 			damage: func(t *testing.T, origin originFixture, _ string) {
 				if err := os.RemoveAll(origin.dir); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		"fetch fails locally for a commit the remote has": {
+			ref: func(origin originFixture) string { return origin.firstSHA },
+			damage: func(t *testing.T, _ originFixture, dst string) {
+				if err := os.Mkdir(filepath.Join(dst, ".git", "FETCH_HEAD"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			},

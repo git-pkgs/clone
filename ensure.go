@@ -104,7 +104,7 @@ func ensure(ctx context.Context, retry Retry, url, dst, ref string, options Ensu
 			}
 		}
 		if err := fetchRef(ctx, retry, url, dst, ref, options.Full); err != nil {
-			return refFetchError(ctx, retry, url, dst, ref, err)
+			return refFetchError(ctx, retry, url, ref, err)
 		}
 		return updateSubmodules(ctx, retry, dst, options.RecurseSubmodules, update)
 	}
@@ -134,7 +134,7 @@ func ensure(ctx context.Context, retry Retry, url, dst, ref string, options Ensu
 	}
 	if ref != "" {
 		if err := fetchRef(ctx, retry, url, dst, ref, options.Full); err != nil {
-			return refFetchError(ctx, retry, url, dst, ref, err)
+			return refFetchError(ctx, retry, url, ref, err)
 		}
 	}
 	return updateSubmodules(ctx, retry, dst, options.RecurseSubmodules, update)
@@ -424,23 +424,33 @@ func fetchRef(ctx context.Context, retry Retry, url, dst, ref string, full bool)
 
 // refFetchError returns err as a *RefNotFoundError when url answers without
 // ref, and err unchanged otherwise.
-func refFetchError(ctx context.Context, retry Retry, url, dst, ref string, err error) error {
-	if ref == "" || ctx.Err() != nil || !remoteLacksRef(ctx, retry, url, dst, ref) {
+func refFetchError(ctx context.Context, retry Retry, url, ref string, err error) error {
+	if ref == "" || ctx.Err() != nil || !remoteLacksRef(ctx, retry, url, ref, err) {
 		return err
 	}
 	return &RefNotFoundError{URL: url, Ref: ref, Err: err}
 }
 
-// remoteLacksRef reports whether url answers without advertising ref under any
-// name git fetch expands it to. ls-remote also matches a pattern against
-// trailing path components, so "release" lists refs/heads/topic/release too. A
-// commit ID names no ref, so it counts as missing only when the fetch did not
-// bring it into dst either.
-func remoteLacksRef(ctx context.Context, retry Retry, url, dst, ref string) bool {
-	policy := retry.Resolved()
-	if ValidCommit(ref) && commitReachable(ctx, policy.Run, dst, ref) {
-		return false
+// missingCommitMarkers are Git's answers to a fetch of a commit ID the remote
+// does not serve: "not our ref" from upload-pack, "unadvertised object" from a
+// protocol v0 client.
+var missingCommitMarkers = []string{"not our ref", "unadvertised object"}
+
+// remoteLacksRef reports whether url answers without ref. ls-remote lists refs
+// by name, so a commit ID is judged on the failed fetch's own output instead.
+// ls-remote also matches a pattern against trailing path components, so
+// "release" lists refs/heads/topic/release too and only the names git fetch
+// expands ref to count. A failed probe is not retried, since it then leaves
+// the fetch error unchanged.
+func remoteLacksRef(ctx context.Context, retry Retry, url, ref string, fetchErr error) bool {
+	if ValidCommit(ref) {
+		msg := fetchErr.Error()
+		return slices.ContainsFunc(missingCommitMarkers, func(marker string) bool {
+			return strings.Contains(msg, marker)
+		})
 	}
+	policy := retry.Resolved()
+	policy.Attempts = 1
 	out, err := doPinnedURL(ctx, policy, url, Command{
 		Label: "ls-remote",
 		Env:   remoteEnv(),
