@@ -711,19 +711,187 @@ func TestEnsureConfiguresLongPathsForCloneFetchAndReset(t *testing.T) {
 	}
 }
 
-func TestEnsureUnknownRefReturnsUnreachableError(t *testing.T) {
+func TestEnsureMissingRefReturnsRefNotFoundError(t *testing.T) {
+	for name, ref := range map[string]string{
+		"branch":             "missing",
+		"commit":             strings.Repeat("a", 40),
+		"trailing path only": "release",
+		"hex-only name":      "deadbeef",
+	} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/existing checkout %t", name, existing), func(t *testing.T) {
+				origin := newOriginFixture(t)
+				runGitTest(t, origin.dir, "branch", "topic/release")
+				dst := filepath.Join(t.TempDir(), "checkout")
+				if existing {
+					if err := Ensure(context.Background(), Retry{}, origin.url, dst, "", false); err != nil {
+						t.Fatalf("Ensure: %v", err)
+					}
+				}
+				err := Ensure(context.Background(), Retry{}, origin.url, dst, ref, false)
+				assertRefNotFound(t, err, origin.url, ref)
+			})
+		}
+	}
+}
+
+func TestEnsureCommitDeletedFromRemoteReturnsRefNotFoundError(t *testing.T) {
 	origin := newOriginFixture(t)
 	dst := filepath.Join(t.TempDir(), "checkout")
-	err := Ensure(context.Background(), Retry{}, origin.url, dst, "missing", false)
-	if err == nil {
-		t.Fatal("Ensure succeeded for missing ref")
+	if err := Ensure(context.Background(), Retry{}, origin.url, dst, origin.featureSHA, false); err != nil {
+		t.Fatalf("Ensure: %v", err)
 	}
-	var unreachable *UnreachableError
-	if !errors.As(err, &unreachable) {
+	runGitTest(t, origin.dir, "branch", "--quiet", "-D", "feature")
+	runGitTest(t, origin.dir, "reflog", "expire", "--expire=now", "--all")
+	runGitTest(t, origin.dir, "gc", "--quiet", "--prune=now")
+	// A plain fetch of a commit dst already holds never asks the remote, so
+	// unshallowing is what sends the request.
+	err := Ensure(context.Background(), Retry{}, origin.url, dst, origin.featureSHA, true)
+	assertRefNotFound(t, err, origin.url, origin.featureSHA)
+}
+
+func TestEnsureProbesMissingRefOnce(t *testing.T) {
+	dst := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dst, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]int{}
+	retry := Retry{
+		Run: func(_ context.Context, _ string, _ []string, args ...string) (string, error) {
+			calls[subcommand(args)]++
+			return "fatal: unable to access 'https://example.invalid/repo/': could not resolve host: example.invalid", errors.New("exit status 128")
+		},
+		Sleep: func(context.Context, time.Duration) error { return nil },
+	}
+	err := Ensure(context.Background(), retry, "https://example.invalid/repo", dst, "main", false)
+	if !errors.As(err, new(*UnreachableError)) {
 		t.Fatalf("error %T = %v, want *UnreachableError", err, err)
 	}
-	if unreachable.URL != origin.url || !strings.Contains(err.Error(), "remote ref") {
-		t.Errorf("error = %v", err)
+	if calls["fetch"] != DefaultAttempts || calls["ls-remote"] != 1 {
+		t.Errorf("calls = %v, want %d fetch and 1 ls-remote", calls, DefaultAttempts)
+	}
+}
+
+func TestEnsureReturnsCancellationDuringRefProbe(t *testing.T) {
+	for name, probe := range map[string]struct {
+		out string
+		err error
+	}{
+		"probe fails":   {"", errGitExit},
+		"probe answers": {"", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dst, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			retry := Retry{
+				Run: func(_ context.Context, _ string, _ []string, args ...string) (string, error) {
+					if subcommand(args) == "ls-remote" {
+						cancel()
+						return probe.out, probe.err
+					}
+					return "fatal: couldn't find remote ref main", errGitExit
+				},
+			}
+			err := Ensure(ctx, retry, "https://example.invalid/repo", dst, "main", false)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("error %T = %v, want context.Canceled", err, err)
+			}
+			if errors.As(err, new(*UnreachableError)) || errors.As(err, new(*RefNotFoundError)) {
+				t.Errorf("error %T = %v, want neither *UnreachableError nor *RefNotFoundError", err, err)
+			}
+		})
+	}
+}
+
+func TestEnsureReturnsCancellationDuringReset(t *testing.T) {
+	for _, ref := range []string{"", "main"} {
+		t.Run("ref "+ref, func(t *testing.T) {
+			dst := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dst, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			retry := Retry{
+				Run: func(_ context.Context, _ string, _ []string, args ...string) (string, error) {
+					if subcommand(args) == "reset" {
+						cancel()
+						return "", errors.New("signal: killed")
+					}
+					return "", nil
+				},
+			}
+			err := Ensure(ctx, retry, "https://example.invalid/repo", dst, ref, false)
+			if !errors.Is(err, context.Canceled) || errors.As(err, new(*UnreachableError)) {
+				t.Errorf("error %T = %v, want context.Canceled", err, err)
+			}
+		})
+	}
+}
+
+func assertRefNotFound(t *testing.T, err error, url, ref string) {
+	t.Helper()
+	var missing *RefNotFoundError
+	if !errors.As(err, &missing) {
+		t.Fatalf("error %T = %v, want *RefNotFoundError", err, err)
+	}
+	if missing.URL != url || missing.Ref != ref {
+		t.Errorf("error = %+v, want URL %q and Ref %q", missing, url, ref)
+	}
+	if errors.As(err, new(*UnreachableError)) {
+		t.Errorf("error %v is also an *UnreachableError", err)
+	}
+}
+
+func TestEnsureFetchFailureWithRefPresentReturnsUnreachableError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ref    func(originFixture) string
+		damage func(t *testing.T, origin originFixture, dst string)
+	}{
+		"remote gone": {
+			ref: func(originFixture) string { return "main" },
+			damage: func(t *testing.T, origin originFixture, _ string) {
+				if err := os.RemoveAll(origin.dir); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		"fetch fails locally for a commit the remote has": {
+			ref: func(origin originFixture) string { return origin.firstSHA },
+			damage: func(t *testing.T, _ originFixture, dst string) {
+				if err := os.Mkdir(filepath.Join(dst, ".git", "FETCH_HEAD"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		"reset fails after fetching the commit": {
+			ref: func(origin originFixture) string { return origin.firstSHA },
+			damage: func(t *testing.T, _ originFixture, dst string) {
+				if err := os.WriteFile(filepath.Join(dst, ".git", "index.lock"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			origin := newOriginFixture(t)
+			dst := filepath.Join(t.TempDir(), "checkout")
+			if err := Ensure(context.Background(), Retry{}, origin.url, dst, "", false); err != nil {
+				t.Fatalf("Ensure: %v", err)
+			}
+			tc.damage(t, origin, dst)
+			err := Ensure(context.Background(), Retry{}, origin.url, dst, tc.ref(origin), false)
+			if !errors.As(err, new(*UnreachableError)) {
+				t.Fatalf("error %T = %v, want *UnreachableError", err, err)
+			}
+			if errors.As(err, new(*RefNotFoundError)) {
+				t.Errorf("error %v is also a *RefNotFoundError", err)
+			}
+		})
 	}
 }
 

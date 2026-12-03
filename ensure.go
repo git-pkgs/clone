@@ -27,6 +27,23 @@ func (e *UnreachableError) Unwrap() error {
 	return e.Err
 }
 
+// RefNotFoundError reports that fetching Ref failed while URL answered
+// without advertising it, typically a commit that was never pushed or a
+// deleted branch.
+type RefNotFoundError struct {
+	URL string
+	Ref string
+	Err error
+}
+
+func (e *RefNotFoundError) Error() string {
+	return fmt.Sprintf("ref %s not found on %s: %s", e.Ref, RedactURL(e.URL), e.Err)
+}
+
+func (e *RefNotFoundError) Unwrap() error {
+	return e.Err
+}
+
 // EnsureOptions configures an EnsureWithOptions operation.
 type EnsureOptions struct {
 	Full              bool // Clone full history and unshallow an existing checkout.
@@ -57,7 +74,8 @@ func EnsureWithOptions(ctx context.Context, retry Retry, url, dst, ref string, o
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.As(err, new(*RefNotFoundError)) {
 		return err
 	}
 	return &UnreachableError{URL: url, Err: err}
@@ -86,7 +104,7 @@ func ensure(ctx context.Context, retry Retry, url, dst, ref string, options Ensu
 			}
 		}
 		if err := fetchRef(ctx, retry, url, dst, ref, options.Full); err != nil {
-			return err
+			return refFetchError(ctx, retry, url, ref, err)
 		}
 		return updateSubmodules(ctx, retry, dst, options.RecurseSubmodules, update)
 	}
@@ -116,7 +134,7 @@ func ensure(ctx context.Context, retry Retry, url, dst, ref string, options Ensu
 	}
 	if ref != "" {
 		if err := fetchRef(ctx, retry, url, dst, ref, options.Full); err != nil {
-			return err
+			return refFetchError(ctx, retry, url, ref, err)
 		}
 	}
 	return updateSubmodules(ctx, retry, dst, options.RecurseSubmodules, update)
@@ -402,6 +420,53 @@ func fetchRef(ctx context.Context, retry Retry, url, dst, ref string, full bool)
 		return fmt.Errorf("%s: %w", strings.TrimSpace(out), err)
 	}
 	return nil
+}
+
+// refFetchError returns the context's error once it has ended, err as a
+// *RefNotFoundError when url answers without ref, and err unchanged otherwise.
+func refFetchError(ctx context.Context, retry Retry, url, ref string, err error) error {
+	if ref != "" && ctx.Err() == nil && remoteLacksRef(ctx, retry, url, ref, err) {
+		err = &RefNotFoundError{URL: url, Ref: ref, Err: err}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+// missingCommitMarkers are Git's answers to a fetch of a commit ID the remote
+// does not serve: "not our ref" from upload-pack, "unadvertised object" from a
+// protocol v0 client.
+var missingCommitMarkers = []string{"not our ref", "unadvertised object"}
+
+// remoteLacksRef judges a full commit ID on the fetch output, since ls-remote
+// lists refs by name and git fetch reads a shorter hex string as a name.
+// ls-remote matches trailing path components, so "release" also lists
+// refs/heads/topic/release and only the names git fetch expands ref to count.
+func remoteLacksRef(ctx context.Context, retry Retry, url, ref string, fetchErr error) bool {
+	if ValidCommit(ref) && (len(ref) == 40 || len(ref) == 64) {
+		msg := fetchErr.Error()
+		return slices.ContainsFunc(missingCommitMarkers, func(marker string) bool {
+			return strings.Contains(msg, marker)
+		})
+	}
+	policy := retry.Resolved()
+	policy.Attempts = 1
+	out, err := doPinnedURL(ctx, policy, url, Command{
+		Label: "ls-remote",
+		Env:   remoteEnv(),
+		Args:  []string{"ls-remote", "--", url, ref},
+	})
+	if err != nil {
+		return false
+	}
+	names := []string{ref, "refs/" + ref, "refs/tags/" + ref, "refs/heads/" + ref, "refs/remotes/" + ref, "refs/remotes/" + ref + "/HEAD"}
+	for line := range strings.SplitSeq(out, "\n") {
+		if _, name, ok := strings.Cut(line, "\t"); ok && slices.Contains(names, strings.TrimSpace(name)) {
+			return false
+		}
+	}
+	return true
 }
 
 // Head returns the object ID at HEAD in dir, or an empty string when dir is
